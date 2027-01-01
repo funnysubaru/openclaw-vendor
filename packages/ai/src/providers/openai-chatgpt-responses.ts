@@ -31,6 +31,7 @@ import {
   resolveNextResponsesEncryptedContentAttempt,
   type ResponsesEncryptedContentAttempt,
 } from "../transports/openai-responses-replay-internal.js";
+import { buildResponsesInputMessage } from "../transports/openai-responses-replay-messages-internal.js";
 import { processResponsesStream } from "../transports/openai-responses-stream-internal.js";
 import {
   createOpenAIProviderAcceptanceHook,
@@ -39,6 +40,7 @@ import {
 import {
   assignTransportErrorDetails,
   notifyProviderStreamOpened,
+  sanitizeTransportPayloadText,
   transportAbortError,
   withProviderResponseHook,
 } from "../transports/transport-stream-shared.js";
@@ -647,12 +649,34 @@ function buildRequestBody(
     replayMode,
   });
 
+  const systemPrompt = stripSystemPromptCacheBoundary(context.systemPrompt ?? "");
+  // SAFETY: 配置校验保证这两个开关只会是布尔值或缺省；这个 api 的 Model 类型没有声明 compat。
+  const compat = model.compat as
+    | { supportsInstructions?: boolean; supportsDeveloperRole?: boolean }
+    | undefined;
+  // gpt-6.2-sol 这类型号不缓存 instructions，系统提示每轮都按未缓存计；登记了 supportsInstructions: false
+  // 就改成输入开头的 developer 项，与另一条传输层（openai-responses-payload-policy.ts）对这个开关的处理一致。
+  // 三种情况仍用 instructions：没有系统提示时（发默认那句）；只能发 system 角色时（ChatGPT 后端拒收）；
+  // 回放压缩点时（压缩点之前的输入会被 OpenAI 丢掉，系统提示会无声消失）。回搬上游 openclaw#202720 与 #235689，上游的开关名是 cachesInstructions。
+  const sendsPromptAsInput =
+    compat?.supportsInstructions === false &&
+    model.reasoning &&
+    compat.supportsDeveloperRole !== false &&
+    systemPrompt.length > 0 &&
+    !messages.some((item) => item.type === "compaction");
+  if (sendsPromptAsInput) {
+    messages.unshift(
+      buildResponsesInputMessage("developer", [
+        { type: "input_text", text: sanitizeTransportPayloadText(systemPrompt) },
+      ]),
+    );
+  }
+
   const body: RequestBody = {
     model: model.id,
     store: false,
     stream: true,
-    instructions:
-      stripSystemPromptCacheBoundary(context.systemPrompt ?? "") || "You are a helpful assistant.",
+    ...(sendsPromptAsInput ? {} : { instructions: systemPrompt || "You are a helpful assistant." }),
     input: messages,
     text: { verbosity: options?.textVerbosity || "low" },
     include: ["reasoning.encrypted_content"],

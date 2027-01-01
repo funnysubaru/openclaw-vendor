@@ -656,8 +656,8 @@ function buildRequestBody(
     | undefined;
   // gpt-6.2-sol 这类型号不缓存 instructions，系统提示每轮都按未缓存计；登记了 supportsInstructions: false
   // 就改成输入开头的 developer 项，与另一条传输层（openai-responses-payload-policy.ts）对这个开关的处理一致。
-  // 两种情况仍用 instructions：只能发 system 角色时（ChatGPT 后端拒收）；回放压缩点时（压缩点之前的输入会被
-  // OpenAI 丢掉，系统提示会无声消失）。回搬上游 openclaw#202720 与 #235689，上游的开关名是 cachesInstructions。
+  // 三种情况仍用 instructions：没有系统提示时（发默认那句）；只能发 system 角色时（ChatGPT 后端拒收）；
+  // 回放压缩点时（压缩点之前的输入会被 OpenAI 丢掉，系统提示会无声消失）。回搬上游 openclaw#202720 与 #235689，上游的开关名是 cachesInstructions。
   const sendsPromptAsInput =
     compat?.supportsInstructions === false &&
     model.reasoning &&

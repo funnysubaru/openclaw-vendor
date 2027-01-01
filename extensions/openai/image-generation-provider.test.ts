@@ -1279,6 +1279,37 @@ describe("openai image generation provider", () => {
       },
     );
 
+    it("moves on to the OpenAI fallbacks when the configured primary is rejected too", async () => {
+      mockCodexAuthOnly();
+      mockCodexImageStream({ imageData: "codex-image" });
+      await rejectOnce(unsupported("gpt-5.6-sol"));
+      await rejectOnce(unsupported("gpt-6.2-sol"));
+
+      const result = await generateOpenAIImage("Draw with a fallback model", {
+        cfg: {
+          agents: {
+            defaults: {
+              model: {
+                primary: "openai/gpt-6.2-sol",
+                // 重复的主型号、默认型号和其他提供方都要跳过。
+                fallbacks: [
+                  "openai/gpt-6.2-sol",
+                  "anthropic/claude-sonnet-5-5",
+                  "openai/gpt-5.6-sol",
+                  "openai/gpt-5.5",
+                  "openai/gpt-5.4",
+                ],
+              },
+            },
+          },
+        },
+        count: 2,
+      });
+
+      expect(requestedModels()).toEqual(["gpt-5.6-sol", "gpt-6.2-sol", "gpt-5.5", "gpt-5.5"]);
+      expect(result.images).toHaveLength(2);
+    });
+
     it("reports the rejection when no other OpenAI model is configured", async () => {
       mockCodexAuthOnly();
       mockCodexImageStream();

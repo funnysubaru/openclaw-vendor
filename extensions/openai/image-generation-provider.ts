@@ -12,6 +12,10 @@ import { extensionForMime } from "openclaw/plugin-sdk/media-mime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { AuthProfileStore } from "openclaw/plugin-sdk/provider-auth";
 import type { resolveApiKeyForProvider } from "openclaw/plugin-sdk/provider-auth-runtime";
+import {
+  resolveAgentModelFallbackValues,
+  resolveAgentModelPrimaryValue,
+} from "openclaw/plugin-sdk/provider-onboard";
 import { hasConfiguredSecretInput } from "openclaw/plugin-sdk/secret-input";
 import { isPrivateNetworkOptInEnabled } from "openclaw/plugin-sdk/ssrf-policy";
 import { filterStringRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
@@ -21,12 +25,18 @@ import {
   isOpenAICodexBaseUrl,
   OPENAI_CODEX_RESPONSES_BASE_URL,
 } from "./base-url.js";
-import { OPENAI_DEFAULT_IMAGE_MODEL as DEFAULT_OPENAI_IMAGE_MODEL } from "./default-models.js";
+import {
+  OPENAI_CODEX_DEFAULT_MODEL,
+  OPENAI_DEFAULT_IMAGE_MODEL as DEFAULT_OPENAI_IMAGE_MODEL,
+} from "./default-models.js";
 import { resolveConfiguredOpenAIBaseUrl } from "./shared.js";
 
 const DEFAULT_OPENAI_IMAGE_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_OPENAI_CODEX_IMAGE_BASE_URL = OPENAI_CODEX_RESPONSES_BASE_URL;
-const DEFAULT_OPENAI_CODEX_IMAGE_RESPONSES_MODEL = "gpt-5.6-sol";
+const OPENAI_MODEL_REF_PREFIX = "openai/";
+const DEFAULT_OPENAI_CODEX_IMAGE_RESPONSES_MODEL = OPENAI_CODEX_DEFAULT_MODEL.slice(
+  OPENAI_MODEL_REF_PREFIX.length,
+);
 const OPENAI_CODEX_IMAGE_INSTRUCTIONS = "You are an image generation assistant.";
 const OPENAI_TRANSPARENT_BACKGROUND_IMAGE_MODEL = "gpt-image-1.5";
 const DEFAULT_OPENAI_IMAGE_TIMEOUT_MS = 180_000;
@@ -728,6 +738,48 @@ async function resolveOptionalApiKeyForProvider(
   }
 }
 
+// 回搬上游 openclaw#158895。订阅账号不一定都能用默认对话型号（2026-12-28 起 gpt-5.6-sol 被拒）：
+// 默认型号仍排第一，原来能用的账号路线不变；被拒后依次改用 agents.defaults.model 里的 OpenAI 型号。
+function resolveCodexImageResponsesModels(cfg: OpenClawConfig | undefined): [string, ...string[]] {
+  const agentModel = cfg?.agents?.defaults?.model;
+  const retryModels = new Set<string>();
+  for (const ref of [
+    resolveAgentModelPrimaryValue(agentModel),
+    ...resolveAgentModelFallbackValues(agentModel),
+  ]) {
+    const modelRef = ref?.trim();
+    const modelId = modelRef?.startsWith(OPENAI_MODEL_REF_PREFIX)
+      ? modelRef.slice(OPENAI_MODEL_REF_PREFIX.length)
+      : undefined;
+    if (modelId && modelId !== DEFAULT_OPENAI_CODEX_IMAGE_RESPONSES_MODEL) {
+      retryModels.add(modelId);
+    }
+  }
+  return [DEFAULT_OPENAI_CODEX_IMAGE_RESPONSES_MODEL, ...retryModels];
+}
+
+// 只认「这个型号不能在 ChatGPT 账号下用」的原文；尺寸错误之类的其他 400 换型号也没用，原样抛出。
+// 9.4 的插件 SDK 没导出上游用的 ProviderHttpError 类，所以按它的 status / errorBody 字段判断。
+function isCodexModelUnavailableError(error: unknown, model: string): boolean {
+  // SAFETY: 两个字段都按 unknown 取出，下一行逐个检查类型。
+  const { status, errorBody } = (error ?? {}) as { status?: unknown; errorBody?: unknown };
+  if (status !== 400 || typeof errorBody !== "string") {
+    return false;
+  }
+  try {
+    const payload: unknown = JSON.parse(errorBody);
+    return (
+      typeof payload === "object" &&
+      payload !== null &&
+      "detail" in payload &&
+      payload.detail ===
+        `The '${model}' model is not supported when using Codex with a ChatGPT account.`
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function logCodexImageAuthSelected(params: {
   req: Parameters<ImageGenerationProvider["generateImage"]>[0];
   authMode?: unknown;
@@ -811,13 +863,12 @@ async function generateOpenAICodexImage(params: {
       detail: "auto",
     })),
   ];
-  const results: ImageGenerationResult[] = [];
-  for (let index = 0; index < count; index += 1) {
+  const requestImage = async (responsesModel: string): Promise<ImageGenerationResult> => {
     const requestResult = await postJsonRequest({
       url: `${baseUrl}/responses`,
       headers,
       body: {
-        model: DEFAULT_OPENAI_CODEX_IMAGE_RESPONSES_MODEL,
+        model: responsesModel,
         input: [
           {
             role: "user",
@@ -850,15 +901,40 @@ async function generateOpenAICodexImage(params: {
     const { response, release } = requestResult;
     try {
       await assertOkOrThrowHttpError(response, "OpenAI Codex image generation failed");
-      results.push(
-        extractCodexImageGenerationResult({
-          body: await readResponseBodyText(response),
-          model,
-          outputFormat: req.outputFormat,
-        }),
-      );
+      return extractCodexImageGenerationResult({
+        body: await readResponseBodyText(response),
+        model,
+        outputFormat: req.outputFormat,
+      });
     } finally {
       await release();
+    }
+  };
+  const [defaultResponsesModel, ...retryResponsesModels] = resolveCodexImageResponsesModels(
+    req.cfg,
+  );
+  let responsesModel = defaultResponsesModel;
+  const results: ImageGenerationResult[] = [];
+  for (let index = 0; index < count; index += 1) {
+    for (;;) {
+      try {
+        results.push(await requestImage(responsesModel));
+        break;
+      } catch (error) {
+        const nextResponsesModel = retryResponsesModels[0];
+        if (!nextResponsesModel || !isCodexModelUnavailableError(error, responsesModel)) {
+          throw error;
+        }
+        retryResponsesModels.shift();
+        const { createSubsystemLogger } = await import("openclaw/plugin-sdk/logging-core");
+        createSubsystemLogger("image-generation/openai").info(
+          `codex image responses model unavailable: responsesModel=${sanitizeLogValue(
+            responsesModel,
+          )} retryResponsesModel=${sanitizeLogValue(nextResponsesModel)}`,
+        );
+        // 同一次请求的后几张图沿用已确认可用的型号，不再重复被拒。
+        responsesModel = nextResponsesModel;
+      }
     }
   }
   const images = results.flatMap((result) => result.images);

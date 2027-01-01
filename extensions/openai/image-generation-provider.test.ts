@@ -62,7 +62,8 @@ vi.mock("openclaw/plugin-sdk/provider-auth-runtime", () => ({
   resolveApiKeyForProvider: resolveApiKeyForProviderMock,
 }));
 
-vi.mock("openclaw/plugin-sdk/provider-http", () => ({
+vi.mock("openclaw/plugin-sdk/provider-http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/provider-http")>()),
   assertOkOrThrowHttpError: assertOkOrThrowHttpErrorMock,
   postJsonRequest: postJsonRequestMock,
   postMultipartRequest: postMultipartRequestMock,
@@ -1200,6 +1201,111 @@ describe("openai image generation provider", () => {
           toolUsage: { image_gen: { total_tokens: 30 } },
         },
       ],
+    });
+  });
+
+  // 回搬上游 openclaw#158895：订阅账号不支持默认对话型号时，改用配置里的 OpenAI 对话型号重试。
+  describe("when the ChatGPT account rejects the default Responses model", () => {
+    const configuredOpenAIModel: OpenClawConfig = {
+      agents: {
+        defaults: {
+          model: { primary: "openai/gpt-6.2-sol", fallbacks: ["anthropic/claude-sonnet-5-5"] },
+        },
+      },
+    };
+    const requestedModels = () =>
+      postJsonRequestMock.mock.calls.map(
+        ([call]) => ((call as RequestCall).body as Record<string, unknown>).model,
+      );
+    // 走真实的错误整理函数，确认 errorBody 里保留的是订阅返回的原始 JSON。
+    const rejectOnce = async (body: string, status = 400, headers: Record<string, string> = {}) => {
+      const { assertOkOrThrowHttpError } = await vi.importActual<
+        typeof import("openclaw/plugin-sdk/provider-http")
+      >("openclaw/plugin-sdk/provider-http");
+      assertOkOrThrowHttpErrorMock.mockImplementationOnce(() =>
+        assertOkOrThrowHttpError(
+          new Response(body, { status, headers }),
+          "OpenAI Codex image generation failed",
+        ),
+      );
+    };
+    // 2027-01-01 用真实订阅取到的 400 正文形状：detail 之外还带 error 字段。
+    const unsupported = (model: string) => {
+      const detail = `The '${model}' model is not supported when using Codex with a ChatGPT account.`;
+      return JSON.stringify({
+        detail,
+        error: {
+          type: "invalid_request_error",
+          code: "model_not_found",
+          message: detail,
+          subreason: "model_not_in_accessible_catalog",
+        },
+      });
+    };
+
+    it("keeps the default model while the account accepts it", async () => {
+      mockCodexAuthOnly();
+      mockCodexImageStream({ imageData: "codex-image" });
+
+      const result = await generateOpenAIImage("Draw with the default model", {
+        cfg: configuredOpenAIModel,
+      });
+
+      expect(requestedModels()).toEqual(["gpt-5.6-sol"]);
+      expect(result.images[0]?.buffer).toEqual(Buffer.from("codex-image"));
+    });
+
+    it.each(["", "x-request-id", "request-id"])(
+      "retries with the configured OpenAI model and keeps it for later images (%s)",
+      async (header) => {
+        mockCodexAuthOnly();
+        mockCodexImageStream({ imageData: "codex-image" });
+        await rejectOnce(
+          unsupported("gpt-5.6-sol"),
+          400,
+          header ? { [header]: "req-image-proof" } : {},
+        );
+
+        const result = await generateOpenAIImage("Draw with the configured model", {
+          cfg: configuredOpenAIModel,
+          count: 2,
+        });
+
+        expect(requestedModels()).toEqual(["gpt-5.6-sol", "gpt-6.2-sol", "gpt-6.2-sol"]);
+        expect(logInfoMock).toHaveBeenCalledWith(
+          "codex image responses model unavailable: responsesModel=gpt-5.6-sol retryResponsesModel=gpt-6.2-sol",
+        );
+        expect(result.images).toHaveLength(2);
+      },
+    );
+
+    it("reports the rejection when no other OpenAI model is configured", async () => {
+      mockCodexAuthOnly();
+      mockCodexImageStream();
+      await rejectOnce(unsupported("gpt-5.6-sol"));
+
+      await expect(
+        generateOpenAIImage("Draw an image", {
+          cfg: { agents: { defaults: { model: "anthropic/claude-sonnet-5-5" } } },
+        }),
+      ).rejects.toThrow("not supported when using Codex with a ChatGPT account");
+      expect(requestedModels()).toEqual(["gpt-5.6-sol"]);
+    });
+
+    it.each([
+      ["another 400", 400, JSON.stringify({ detail: "Invalid image size" })],
+      ["a rejection of a different model", 400, unsupported("gpt-image-2")],
+      ["a non-JSON 400", 400, "model is not supported when using Codex with a ChatGPT account."],
+      ["the same text on another status", 403, unsupported("gpt-5.6-sol")],
+    ])("does not retry %s", async (_name, status, body) => {
+      mockCodexAuthOnly();
+      mockCodexImageStream();
+      await rejectOnce(body, status);
+
+      await expect(
+        generateOpenAIImage("Draw an image", { cfg: configuredOpenAIModel }),
+      ).rejects.toThrow("OpenAI Codex image generation failed");
+      expect(requestedModels()).toEqual(["gpt-5.6-sol"]);
     });
   });
 
